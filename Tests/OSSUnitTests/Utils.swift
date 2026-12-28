@@ -1,5 +1,5 @@
 
-import AlibabaCloudOSS
+@testable import AlibabaCloudOSS
 import Crypto
 import Foundation
 import XCTest
@@ -174,4 +174,45 @@ extension Data {
     func toBase64String() -> String {
         return base64EncodedString(options: .lineLength64Characters)
     }
+}
+
+/// FIFO transport fixture for tests that await each operation before inspecting requests.
+final class ScriptedOSSTransport: ExecuteMiddleware {
+    private(set) var requests: [RequestMessage] = []
+    private(set) var contexts: [ExecuteContext] = []
+    private var responses: [ResponseMessage]
+
+    init(_ responses: [ResponseMessage] = []) {
+        self.responses = responses
+    }
+
+    func execute(request: RequestMessage, context: ExecuteContext) async throws -> ResponseMessage {
+        requests.append(request)
+        contexts.append(context)
+        guard !responses.isEmpty else {
+            XCTFail("Unexpected OSS request: \(request.method) \(request.requestUri)")
+            throw UnitTestError("Unexpected request after scripted responses were exhausted")
+        }
+        var response = responses.removeFirst()
+        response.request = request
+        return response
+    }
+
+    func makeClient() -> Client {
+        Client(Configuration.default().withRegion("cn-hangzhou").withEndpoint("oss.example.invalid")
+            .withCredentialsProvider(AnonymousCredentialsProvider()).withRetryer(NopRetryer())) { $0.executeMW = self }
+    }
+
+    static func xml(_ body: String, status: Int = 200) -> ResponseMessage {
+        ResponseMessage(statusCode: status, headers: ["Content-Type": "application/xml"],
+                        content: .data(Data(body.utf8)))
+    }
+}
+
+func decodedQuery(_ components: URLComponents) -> [String: String] {
+    Dictionary((components.queryItems ?? []).map { ($0.name, $0.value ?? "") },
+               uniquingKeysWith: { first, second in
+                   XCTFail("Duplicate query parameter with values \(first) and \(second)")
+                   return first
+               })
 }

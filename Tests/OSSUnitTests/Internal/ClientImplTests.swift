@@ -1,5 +1,8 @@
 
 @testable import AlibabaCloudOSS
+#if canImport(FoundationNetworking)
+    import FoundationNetworking
+#endif
 import XCTest
 
 final class ClientImplTests: XCTestCase {
@@ -507,6 +510,128 @@ final class ClientImplTests: XCTestCase {
         XCTAssertNoThrow(try client.verifyOperation(input: input))
     }
 
+    func testExecutePreservesLogicalInputAndPassesResolvedRequestAndOptions() async throws {
+        let sent = Data([0, 0x80, 0xFF])
+        let received = Data("written".utf8)
+        let transport = ScriptedOSSTransport([
+            ResponseMessage(statusCode: 201, headers: ["x-oss-request-id": "request-1"], content: .data(received)),
+        ])
+        let config = Configuration.default().withRegion("cn-hangzhou").withEndpoint("unused.example.invalid")
+            .withCredentialsProvider(AnonymousCredentialsProvider()).withUserAgent("client-fixture").withRetryer(NopRetryer())
+        let client = ClientImpl(config, [{ options in
+            options.executeMW = transport
+            options.bucketNameResolver = { input in
+                XCTAssertEqual(input.bucket, "logical-bucket")
+                return "physical-bucket"
+            }
+            options.endpointProvider = { input in
+                XCTAssertEqual(input.bucket, "logical-bucket")
+                XCTAssertEqual(input.key, "folder/key +")
+                return "https://route.example.invalid:8443/custom/folder/key%20%2B"
+            }
+        }])
+        var input = OperationInput(operationName: "PutObject", method: "PUT",
+                                   headers: ["X-Fixture": "header", "User-Agent": "overridden"],
+                                   parameters: ["param+": "two /"], body: .data(sent),
+                                   bucket: "logical-bucket", key: "folder/key +")
+        let expiry = Date(timeIntervalSince1970: 2_000_000_000)
+        input.metadata.set(key: AttributeKeys.expirationTime, value: expiry)
+        input.metadata.set(key: AttributeKeys.progressDelegate,
+                           value: ProgressDelegateDesc(delegate: ProgressClosure { _, _, _ in }, upload: true))
+        let handler = RecordingClientResponseHandler()
+        input.metadata.append(key: AttributeKeys.responseHandler, value: handler)
+        var options = OperationOptions(retryMaxAttempts: 4, readWriteTimeout: 17)
+        options.saveToURL = true
+
+        let output = try await client.execute(with: &input, args: options)
+        XCTAssertEqual(output.input?.bucket, "logical-bucket")
+        XCTAssertEqual(output.input?.operationName, "PutObject")
+        XCTAssertEqual(output.statusCode, 201)
+        XCTAssertEqual(output.headers, ["x-oss-request-id": "request-1"])
+        XCTAssertEqual(try output.body?.readData(), received)
+        XCTAssertEqual(handler.statusCodes, [201])
+        XCTAssertEqual(transport.requests.count, 1)
+        let request = try XCTUnwrap(transport.requests.first)
+        XCTAssertEqual(request.method, "PUT")
+        XCTAssertEqual(request.requestUri.absoluteString, "https://route.example.invalid:8443/custom/folder/key%20%2B?param%2B=two%20%2F")
+        XCTAssertEqual(request.headers["x-fixture"], "header")
+        XCTAssertTrue(request.headers["user-agent"]?.hasSuffix(" /client-fixture") == true)
+        XCTAssertNil(request.headers["User-Agent"])
+        XCTAssertEqual(try request.content?.readData(), sent)
+        let context = try XCTUnwrap(transport.contexts.first)
+        XCTAssertEqual(context.signingContext?.bucket, "physical-bucket")
+        XCTAssertEqual(context.signingContext?.key, "folder/key +")
+        XCTAssertEqual(context.signingContext?.expirationTime, expiry)
+        XCTAssertEqual(context.retryMaxAttempts, 4)
+        XCTAssertEqual(context.readWriteTimeout, 17)
+        XCTAssertEqual(context.saveToURL, true)
+        XCTAssertEqual(context.progressDelegate?.upload, true)
+    }
+
+    func testPreflightAndInvalidEndpointProviderDoNotReachTransport() async {
+        let transport = ScriptedOSSTransport()
+        let config = Configuration.default().withRegion("cn-hangzhou")
+        let client = ClientImpl(config, [{ options in
+            options.executeMW = transport
+            options.endpointProvider = { _ in "https://[" }
+        }])
+        var input = OperationInput(method: "GET", bucket: "bad_Bucket", key: "key")
+        await assertThrowsAsyncError(try await client.execute(with: &input)) {
+            XCTAssertEqual(($0 as? ClientError)?.code, "ValidationError")
+            XCTAssertEqual(($0 as? ClientError)?.message, "Bucket name is invalid, got bad_Bucket.")
+        }
+        input.bucket = "valid-bucket"
+        await assertThrowsAsyncError(try await client.execute(with: &input)) {
+            XCTAssertEqual(($0 as? ClientError)?.code, "RequestError")
+            XCTAssertEqual(($0 as? ClientError)?.message, "Request error: Build url fail. url: https://[")
+        }
+        XCTAssertTrue(transport.requests.isEmpty)
+    }
+
+    func testCredentialsFailurePreservesUnderlyingErrorAndDoesNotReachTransport() async {
+        let transport = ScriptedOSSTransport()
+        let config = Configuration.default().withRegion("cn-hangzhou")
+            .withCredentialsProvider(FailingClientCredentialsProvider()).withRetryer(NopRetryer())
+        let client = ClientImpl(config, [{ $0.executeMW = transport }])
+        var input = OperationInput(method: "GET", bucket: "test-bucket", key: "key")
+        await assertThrowsAsyncError(try await client.execute(with: &input)) {
+            let error = $0 as? ClientError
+            XCTAssertEqual(error?.code, "CredentialsFetchError")
+            XCTAssertEqual((error?.innerError as? UnitTestError)?.message, "fixture credentials unavailable")
+        }
+        XCTAssertTrue(transport.requests.isEmpty)
+    }
+
+    func testSessionConfigurationMapsProxySchemesTimeoutsAndConnectionLimit() throws {
+        for (proxy, schemes) in [("proxy.example.invalid:8181", ["HTTP", "HTTPS"]),
+                                 ("http://proxy.example.invalid:8181", ["HTTP"]),
+                                 ("https://proxy.example.invalid:8181", ["HTTPS"])] {
+            let config = Configuration.default().withProxyHost(proxy).withTimeoutIntervalForRequest(7)
+                .withTimeoutIntervalForResource(23).withMaxConnectionsPerHost(3)
+            let (session, owner) = ClientImpl.resolveURLSession(config)
+            defer { session.invalidateAndCancel() }
+            XCTAssertTrue(owner)
+            XCTAssertEqual(session.configuration.timeoutIntervalForRequest, 7)
+            XCTAssertEqual(session.configuration.timeoutIntervalForResource, 23)
+            XCTAssertEqual(session.configuration.requestCachePolicy, .reloadIgnoringLocalCacheData)
+            XCTAssertEqual(session.configuration.httpMaximumConnectionsPerHost, 3)
+            XCTAssertEqual(session.delegateQueue.maxConcurrentOperationCount, 3)
+            XCTAssertTrue(session.delegate is OSSURLSessionDelegate)
+            let dictionary = try XCTUnwrap(session.configuration.connectionProxyDictionary)
+            for scheme in ["HTTP", "HTTPS"] {
+                if schemes.contains(scheme) {
+                    XCTAssertEqual(dictionary["\(scheme)Enable"] as? Bool, true, proxy)
+                    XCTAssertEqual(dictionary["\(scheme)Proxy"] as? String, "proxy.example.invalid", proxy)
+                    XCTAssertEqual(dictionary["\(scheme)Port"] as? Int, 8181, proxy)
+                } else {
+                    XCTAssertNil(dictionary["\(scheme)Enable"], proxy)
+                    XCTAssertNil(dictionary["\(scheme)Proxy"], proxy)
+                    XCTAssertNil(dictionary["\(scheme)Port"], proxy)
+                }
+            }
+        }
+    }
+
     func testVerifyOperationEndpointAndInitError() {
         // No region and no endpoint -> endpoint cannot be resolved.
         let noEndpoint = ClientImpl(
@@ -526,6 +651,20 @@ final class ClientImplTests: XCTestCase {
         XCTAssertThrowsError(try badAccount.verifyOperation(input: OperationInput())) {
             XCTAssertEqual("ValidationError", ($0 as? ClientError)?.code)
         }
+    }
+}
+
+private struct FailingClientCredentialsProvider: CredentialsProvider {
+    func getCredentials() async throws -> Credentials {
+        throw UnitTestError("fixture credentials unavailable")
+    }
+}
+
+private final class RecordingClientResponseHandler: ResponseHandler {
+    private(set) var statusCodes: [Int] = []
+
+    func onResponse(request _: RequestMessage, response: ResponseMessage) throws {
+        statusCodes.append(response.statusCode)
     }
 }
 

@@ -34,6 +34,40 @@ class LogAgentTests: XCTestCase {
         """
         XCTAssertEqual(logger.data, output.data(using: .utf8))
     }
+
+    func testRequestDescriptionIncludesMethodURLAndHeaders() throws {
+        let url = try XCTUnwrap(URL(string: "https://bucket.example.invalid/object%20key"))
+        let request = RequestMessage(method: "PUT", requestUri: url, headers: [
+            "content-type": "application/octet-stream", "x-oss-meta-fixture": "value",
+        ])
+
+        let description = request.description
+        XCTAssertTrue(description.contains("method: PUT"))
+        XCTAssertTrue(description.contains("url: \(url.absoluteString)"))
+        XCTAssertTrue(description.contains("content-type: application/octet-stream"))
+        XCTAssertTrue(description.contains("x-oss-meta-fixture: value"))
+    }
+
+    func testResponseDescriptionIncludesStatusAndHeadersWithOrWithoutRequest() throws {
+        let url = try XCTUnwrap(URL(string: "https://bucket.example.invalid/object"))
+        let request = RequestMessage(method: "HEAD", requestUri: url)
+        let cases: [RequestMessage?] = [request, nil]
+        for request in cases {
+            let response = ResponseMessage(statusCode: 503, headers: [
+                "x-oss-request-id": "request-42", "retry-after": "3",
+            ], request: request)
+            let description = response.description
+
+            XCTAssertTrue(description.contains("status code: 503"))
+            XCTAssertTrue(description.contains("x-oss-request-id: request-42"))
+            XCTAssertTrue(description.contains("retry-after: 3"))
+            if request != nil {
+                XCTAssertTrue(description.contains("request url: \(url.absoluteString)"))
+            } else {
+                XCTAssertFalse(description.contains("request url:"))
+            }
+        }
+    }
 }
 
 final class LogAgentTest: LogAgent, @unchecked Sendable {

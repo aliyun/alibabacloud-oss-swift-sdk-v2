@@ -86,4 +86,94 @@ final class ExpiringValueTests: XCTestCase {
         }
         XCTAssertEqual(value, 1)
     }
+
+    func testFailedRefreshIsCached() async {
+        let cache = ExpiringValue(1, expires: .distantPast)
+        await assertThrowsAsyncError(try await cache.getValue {
+            throw RefreshFailure.unavailable
+        }) {
+            XCTAssertEqual($0 as? RefreshFailure, .unavailable)
+        }
+        await assertThrowsAsyncError(try await cache.getValue {
+            XCTFail("A failed cache must not start another refresh")
+            return (2, .distantFuture)
+        }) {
+            XCTAssertEqual($0 as? RefreshFailure, .unavailable)
+        }
+    }
+
+    func testCancellingCacheCancelsInitialLoad() async {
+        let (pending, release) = AsyncStream<Void>.makeStream()
+        let cache = ExpiringValue<Int> {
+            for await _ in pending {}
+            try Task.checkCancellation()
+            return (1, .distantFuture)
+        }
+
+        await cache.cancel()
+        release.finish()
+        await assertThrowsAsyncError(try await cache.getValue {
+            XCTFail("The cancelled initial load must not be replaced")
+            return (2, .distantFuture)
+        }) {
+            XCTAssertTrue($0 is CancellationError, "Unexpected error: \($0)")
+        }
+    }
+
+    func testCancellingWaitingCallerCancelsRefresh() async {
+        let (pending, release) = AsyncStream<Void>.makeStream()
+        let started = expectation(description: "Refresh started")
+        let cache = ExpiringValue(1, expires: .distantPast)
+        let caller = Task {
+            try await cache.getValue {
+                started.fulfill()
+                for await _ in pending {}
+                try Task.checkCancellation()
+                return (2, .distantFuture)
+            }
+        }
+
+        await fulfillment(of: [started], timeout: 5)
+        caller.cancel()
+        release.finish()
+        await assertThrowsAsyncError(try await caller.value) {
+            XCTAssertTrue($0 is CancellationError, "Unexpected error: \($0)")
+        }
+    }
+
+    func testBackgroundRefreshServesCachedValueUntilCancelled() async throws {
+        // Refresh is due, but the cached value cannot expire during the test.
+        let cache = ExpiringValue(1, expires: .distantFuture, threshold: .greatestFiniteMagnitude)
+        let (pending, release) = AsyncStream<Void>.makeStream()
+        let served = expectation(description: "Both reads returned without waiting for the refresh")
+        let finished = expectation(description: "Background refresh observed cancellation")
+
+        await cache.cancel() // No refresh is pending yet.
+        let reads = Task {
+            defer { served.fulfill() }
+            let first = try await cache.getValue {
+                for await _ in pending {}
+                defer { finished.fulfill() }
+                XCTAssertTrue(Task.isCancelled)
+                try Task.checkCancellation()
+                return (2, .distantFuture)
+            }
+            let second = try await cache.getValue {
+                XCTFail("An in-flight refresh must not be duplicated")
+                return (3, .distantFuture)
+            }
+            XCTAssertEqual(first, 1)
+            XCTAssertEqual(second, 1)
+        }
+
+        await fulfillment(of: [served], timeout: 5)
+        await cache.cancel()
+        release.finish()
+        await fulfillment(of: [finished], timeout: 5)
+        try await reads.value
+    }
+
+    private enum RefreshFailure: Error {
+        case unavailable
+    }
 }

@@ -815,6 +815,96 @@ final class ClientMockTests: XCTestCase {
     }
 }
 
+extension ClientMockTests {
+    func testExistenceHelpersOnlySwallowExpectedMissingErrors() async throws {
+        let acl = "<AccessControlPolicy><Owner><ID>owner</ID></Owner><AccessControlList><Grant>private</Grant></AccessControlList></AccessControlPolicy>"
+        let transport = ScriptedOSSTransport([
+            ScriptedOSSTransport.xml(acl),
+            ScriptedOSSTransport.xml("<Error><Code>NoSuchBucket</Code></Error>", status: 404),
+            ScriptedOSSTransport.xml("<Error><Code>AccessDenied</Code></Error>", status: 403),
+            ResponseMessage(statusCode: 200),
+            ScriptedOSSTransport.xml("<Error><Code>NoSuchKey</Code></Error>", status: 404),
+            ResponseMessage(statusCode: 404),
+            ScriptedOSSTransport.xml("<Error><Code>NoSuchVersion</Code></Error>", status: 404),
+            ResponseMessage(statusCode: 403),
+        ])
+        let client = transport.makeClient()
+        let bucket = "test-bucket"
+        let key = "dir/a+"
+        let bucketExists = try await client.isBucketExist(bucket)
+        let bucketMissing = try await client.isBucketExist(bucket)
+        XCTAssertTrue(bucketExists)
+        XCTAssertFalse(bucketMissing)
+        await assertThrowsAsyncError(try await client.isBucketExist(bucket)) {
+            XCTAssertEqual(($0 as? ServerError)?.code, "AccessDenied")
+        }
+        let objectExists = try await client.isObjectExist(bucket, key, "v+/=")
+        let objectMissing = try await client.isObjectExist(bucket, key)
+        let empty404 = try await client.isObjectExist(bucket, key)
+        XCTAssertTrue(objectExists)
+        XCTAssertFalse(objectMissing)
+        XCTAssertFalse(empty404)
+        await assertThrowsAsyncError(try await client.isObjectExist(bucket, key, "v+/=")) {
+            XCTAssertEqual(($0 as? ServerError)?.code, "NoSuchVersion")
+        }
+        await assertThrowsAsyncError(try await client.isObjectExist(bucket, key)) {
+            XCTAssertEqual(($0 as? ServerError)?.statusCode, 403)
+            XCTAssertEqual(($0 as? ServerError)?.code, "BadErrorResponse")
+        }
+        XCTAssertEqual(transport.requests.map { $0.method }, ["GET", "GET", "GET", "HEAD", "HEAD", "HEAD", "HEAD", "HEAD"])
+        for (index, request) in transport.requests.enumerated() {
+            let components = try XCTUnwrap(URLComponents(url: request.requestUri, resolvingAgainstBaseURL: false))
+            XCTAssertEqual(components.host, "test-bucket.oss.example.invalid")
+            if index < 3 {
+                XCTAssertEqual(components.percentEncodedPath, "/")
+                XCTAssertEqual(decodedQuery(components), ["acl": ""])
+            } else {
+                XCTAssertEqual(components.percentEncodedPath, "/dir/a%2B")
+                var query = ["objectMeta": ""]
+                if index == 3 || index == 6 { query["versionId"] = "v+/=" }
+                XCTAssertEqual(decodedQuery(components), query)
+            }
+        }
+    }
+
+    @available(macOS 12.0, iOS 15.0, watchOS 8.0, tvOS 15.0, *)
+    func testGetObjectToFileReplacesDestinationAndRejectsNonFileBody() async throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? manager.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("downloaded")
+        let destination = directory.appendingPathComponent("destination")
+        let payload = Data("123456789".utf8)
+        try payload.write(to: source)
+        try Data("old data".utf8).write(to: destination)
+        let transport = ScriptedOSSTransport([
+            ResponseMessage(statusCode: 200, headers: ["x-oss-hash-crc64ecma": String(0x995D_C9BB_DF19_39FA as UInt64)], content: .file(source)),
+            ResponseMessage(statusCode: 200, content: .data(payload)),
+        ])
+        let client = transport.makeClient()
+        let request = GetObjectRequest(bucket: "test-bucket", key: "object")
+        let options = OperationOptions(retryMaxAttempts: 2, readWriteTimeout: 8)
+        let result = try await client.getObjectToFile(request, destination, options)
+        guard case let .file(file)? = result.body else {
+            return XCTFail("Expected file-backed response")
+        }
+        XCTAssertEqual(file, destination)
+        XCTAssertEqual(try Data(contentsOf: destination), payload)
+        XCTAssertFalse(manager.fileExists(atPath: source.path))
+        let context = try XCTUnwrap(transport.contexts.first)
+        XCTAssertEqual(context.saveToURL, true)
+        XCTAssertEqual(context.retryMaxAttempts, 2)
+        XCTAssertEqual(context.readWriteTimeout, 8)
+
+        await assertThrowsAsyncError(try await client.getObjectToFile(request, directory.appendingPathComponent("not-created"))) {
+            XCTAssertEqual(($0 as? ClientError)?.code, "ParameterError")
+            XCTAssertEqual(($0 as? ClientError)?.message, "Invalid field, result.body.")
+        }
+        XCTAssertEqual(transport.contexts.map { $0.saveToURL }, [true, true])
+    }
+}
+
 private class MockSendRequest: ExecuteMiddleware {
     var reponses: [ResponseMessage] = []
     var requests: [RequestMessage] = []
