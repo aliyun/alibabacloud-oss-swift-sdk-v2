@@ -38,10 +38,8 @@ struct ServerResponseHandler: ResponseHandler {
         if let bodyData = body, bodyData.count > 0 {
             do {
                 let dict = try Dictionary<String, Any>.withXMLData(data: bodyData)
-                if let error = dict["Error"], let fields = error as? [String: String] {
-                    for (key, value) in fields {
-                        errorFields[key] = value
-                    }
+                if let fields = dict["Error"] as? [String: Any] {
+                    errorFields = fields.compactMapValues { $0 as? String }
                 } else {
                     let bodyStr = String(data: bodyData, encoding: .utf8) ?? ""
                     errorFields["Message"] =

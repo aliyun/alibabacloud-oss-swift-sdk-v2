@@ -43,6 +43,35 @@ final class ErrorsTests: XCTestCase {
         XCTAssertEqual(transport.requests.count, 1)
     }
 
+    func testServiceErrorKeepsStringFieldsWithNestedAccessDeniedDetail() async {
+        let xml = """
+        <Error>
+          <Code>AccessDenied</Code>
+          <Message>Access denied by bucket policy.</Message>
+          <RequestId>req-42</RequestId>
+          <EC>0003-0001</EC>
+          <AccessDeniedDetail>
+            <PolicyType>BucketPolicy</PolicyType>
+            <AuthAction>oss:ListObjects</AuthAction>
+          </AccessDeniedDetail>
+        </Error>
+        """
+        let transport = ScriptedOSSTransport([ScriptedOSSTransport.xml(xml, status: 403)])
+        let client = transport.makeClient()
+
+        await assertThrowsAsyncError(try await client.listObjectsV2(ListObjectsV2Request(bucket: "test-bucket"))) {
+            let error = $0 as? ServerError
+            XCTAssertEqual(error?.statusCode, 403)
+            XCTAssertEqual(error?.code, "AccessDenied")
+            XCTAssertEqual(error?.message, "Access denied by bucket policy.")
+            XCTAssertEqual(error?.requestId, "req-42")
+            XCTAssertEqual(error?.ec, "0003-0001")
+            XCTAssertNil(error?.errorFields["AccessDeniedDetail"])
+            XCTAssertEqual(error?.snapshot, Data(xml.utf8))
+        }
+        XCTAssertEqual(transport.requests.count, 1)
+    }
+
     func testClientErrorCodesDriveDefaultRetryPolicy() {
         let cause = URLError(.timedOut)
         let cases: [(error: ClientError, code: String, retryable: Bool)] = [
